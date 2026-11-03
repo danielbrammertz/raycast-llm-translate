@@ -179,11 +179,13 @@ struct SplitPayload: Decodable {
   let secondaryLanguage: String
   let apiKey: String
   let model: String
+  let models: [String]? // OpenRouter fallback order, from the extension's modelRouting()
 }
 
 private struct ChatMessage: Encodable { let role: String; let content: String }
 private struct ChatRequest: Encodable {
   let model: String
+  let models: [String]? // omitted from the JSON when nil
   let temperature: Double
   let max_tokens: Int
   let messages: [ChatMessage]
@@ -192,7 +194,59 @@ private struct ChatMessageOut: Decodable { let content: String? }
 private struct ChatChoice: Decodable { let message: ChatMessageOut }
 private struct ChatResponse: Decodable { let choices: [ChatChoice]? }
 
-enum ExplainError: Error { case badStatus(Int), empty }
+enum ExplainError: Error { case badStatus(Int), empty, api(String) }
+
+// MARK: - Diagnostics
+
+/// The same JSONL log the Raycast commands append to (src/diagnostics.ts): one JSON object per
+/// line. Never the API key or any text — only sizes, status codes, timings and error details.
+let diagLogPath = (NSHomeDirectory() as NSString)
+  .appendingPathComponent("Library/Logs/raycast-llm-translate/diagnostics.jsonl")
+
+func diagLog(_ fields: [String: Any]) {
+  var rec = fields
+  let formatter = ISO8601DateFormatter()
+  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+  formatter.timeZone = .current
+  rec["ts"] = formatter.string(from: Date())
+  guard JSONSerialization.isValidJSONObject(rec),
+        var line = try? JSONSerialization.data(withJSONObject: rec, options: [.sortedKeys])
+  else { return }
+  line.append(0x0A)
+  try? FileManager.default.createDirectory(
+    atPath: (diagLogPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true,
+    attributes: [.posixPermissions: 0o700])
+  // O_APPEND: one write() lands whole at the end, even if a Raycast command appends at the same time.
+  let fd = open(diagLogPath, O_WRONLY | O_APPEND | O_CREAT, 0o600)
+  guard fd >= 0 else { return }
+  defer { close(fd) }
+  _ = line.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+}
+
+/// NSError → JSON, including the CFNetwork stream error (often a POSIX errno such as 54 = ECONNRESET).
+func describeError(_ error: Error) -> [String: Any] {
+  let ns = error as NSError
+  var out: [String: Any] = ["domain": ns.domain, "code": ns.code, "message": ns.localizedDescription]
+  for key in ["_kCFStreamErrorDomainKey", "_kCFStreamErrorCodeKey"] {
+    if let v = ns.userInfo[key] as? Int { out[key] = v }
+  }
+  if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+    out["underlying"] = ["domain": underlying.domain, "code": underlying.code, "message": underlying.localizedDescription]
+  }
+  return out
+}
+
+/// A few words for the pill itself, so a failed lookup says what failed.
+func shortReason(_ error: Error) -> String {
+  switch error {
+  case ExplainError.badStatus(let code): return "HTTP \(code)"
+  case ExplainError.empty: return "empty response"
+  case ExplainError.api(let message): return String(message.prefix(120))
+  default:
+    if let urlError = error as? URLError, urlError.code == .timedOut { return "timed out" }
+    return error.localizedDescription
+  }
+}
 
 func explainSystemPrompt(primary: String, secondary: String) -> String {
   "You are helping a \(primary) speaker learn \(secondary) vocabulary. Given a sentence and a " +
@@ -208,7 +262,7 @@ func explainSystemPrompt(primary: String, secondary: String) -> String {
 
 func fetchExplanation(phrase: String, payload: SplitPayload) async throws -> String {
   let reqBody = ChatRequest(
-    model: payload.model, temperature: 0.4, max_tokens: 500,
+    model: payload.model, models: payload.models, temperature: 0.4, max_tokens: 500,
     messages: [
       ChatMessage(
         role: "system",
@@ -226,13 +280,66 @@ func fetchExplanation(phrase: String, payload: SplitPayload) async throws -> Str
   request.setValue("Raycast LLM Translate", forHTTPHeaderField: "X-Title")
   request.httpBody = try JSONEncoder().encode(reqBody)
 
-  let (data, response) = try await URLSession.shared.data(for: request)
-  guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-    throw ExplainError.badStatus((response as? HTTPURLResponse)?.statusCode ?? -1)
+  let started = Date()
+  var rec: [String: Any] = [
+    "event": "end", "cmd": "pill-explain", "attempt": String(UUID().uuidString.prefix(8)).lowercased(),
+    "phraseChars": phrase.count, "model": payload.model, "models": payload.models ?? [payload.model],
+  ]
+  func logOutcome(_ outcome: String, _ extra: [String: Any] = [:]) {
+    rec["outcome"] = outcome
+    rec["totalMs"] = Int(Date().timeIntervalSince(started) * 1000)
+    rec.merge(extra) { _, new in new }
+    diagLog(rec)
   }
-  let decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
-  let text = decoded.choices?.first?.message.content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  guard !text.isEmpty else { throw ExplainError.empty }
+
+  let data: Data
+  let response: URLResponse
+  do {
+    (data, response) = try await URLSession.shared.data(for: request)
+  } catch {
+    if (error as? URLError)?.code == .cancelled || Task.isCancelled {
+      logOutcome("cancelled") // the user selected something else before this one landed
+    } else {
+      logOutcome("error", ["error": ["kind": "network", "message": shortReason(error), "detail": describeError(error)]])
+    }
+    throw error
+  }
+
+  let httpResponse = response as? HTTPURLResponse
+  let status = httpResponse?.statusCode ?? -1
+  var http: [String: Any] = ["status": status, "bodyChars": data.count]
+  for name in ["cf-ray", "x-generation-id", "retry-after", "content-type"] {
+    if let v = httpResponse?.value(forHTTPHeaderField: name) { http[name] = v }
+  }
+  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+  let choice = (json?["choices"] as? [[String: Any]])?.first
+  var openrouter: [String: Any] = [
+    "id": json?["id"] ?? NSNull(), "provider": json?["provider"] ?? NSNull(), "model": json?["model"] ?? NSNull(),
+    "finish": choice?["finish_reason"] ?? NSNull(), "nativeFinish": choice?["native_finish_reason"] ?? NSNull(),
+  ]
+  // true = OpenRouter answered with the fallback model (e.g. the primary was rate-limited)
+  if let served = json?["model"] as? String { openrouter["fallback"] = !served.hasPrefix(payload.model) }
+  rec["openrouter"] = openrouter
+
+  guard (200..<300).contains(status) else {
+    http["body"] = String(decoding: data.prefix(4000), as: UTF8.self)
+    logOutcome("error", ["http": http, "error": ["kind": "http", "message": "HTTP \(status)"]])
+    throw ExplainError.badStatus(status)
+  }
+  // OpenRouter reports errors after it accepted the request with HTTP 200 and an `error` object.
+  if let apiError = (json?["error"] as? [String: Any]) ?? (choice?["error"] as? [String: Any]) {
+    http["body"] = String(decoding: data.prefix(4000), as: UTF8.self)
+    let message = (apiError["message"] as? String) ?? "unknown error"
+    logOutcome("error", ["http": http, "error": ["kind": "provider", "message": message]])
+    throw ExplainError.api(message)
+  }
+  let decoded = try? JSONDecoder().decode(ChatResponse.self, from: data)
+  let text = decoded?.choices?.first?.message.content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  guard !text.isEmpty else {
+    logOutcome("error", ["http": http, "error": ["kind": "empty", "message": "empty response"]])
+    throw ExplainError.empty
+  }
+  logOutcome("ok", ["http": http, "resultChars": text.count])
   return text
 }
 
@@ -320,7 +427,8 @@ final class SplitController: NSObject, NSTextViewDelegate {
         DispatchQueue.main.async { self.setBottomContent(text, animated: true) }
       } catch {
         guard !Task.isCancelled else { return }
-        DispatchQueue.main.async { self.setBottomContent("Could not look that up.", animated: true) }
+        let reason = shortReason(error)
+        DispatchQueue.main.async { self.setBottomContent("Could not look that up (\(reason)).", animated: true) }
       }
     }
     currentTask = task
@@ -470,7 +578,10 @@ func showPanel(_ panel: NSPanel, effect: PillView, winW: CGFloat) {
 
 if isSplit {
   let stdinData = FileHandle.standardInput.readDataToEndOfFile()
-  guard let payload = try? JSONDecoder().decode(SplitPayload.self, from: stdinData) else { exit(0) }
+  guard let payload = try? JSONDecoder().decode(SplitPayload.self, from: stdinData) else {
+    diagLog(["event": "pill-error", "mode": "split", "stage": "payload", "bytes": stdinData.count])
+    exit(0)
+  }
 
   let topFont = NSFont.systemFont(ofSize: 12, weight: .regular)
   let gapH: CGFloat = 10
@@ -566,7 +677,10 @@ if isSplit {
   let stdinData = FileHandle.standardInput.readDataToEndOfFile()
   guard var text = String(data: stdinData, encoding: .utf8)?
     .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
-  else { exit(0) }
+  else {
+    diagLog(["event": "pill-error", "mode": "plain", "stage": "payload", "bytes": stdinData.count])
+    exit(0)
+  }
   if text.count > 4000 { text = String(text.prefix(4000)) + "…" }
 
   let label = NSTextField(wrappingLabelWithString: text)

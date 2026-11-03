@@ -1,20 +1,17 @@
 import { Clipboard, Toast, getPreferenceValues, showToast } from "@raycast/api";
+import { Attempt, describeApiKey } from "./diagnostics";
+import { emptyResultError, failureKind, failureMessage, postChatCompletion } from "./openrouter";
 import {
   CONFIG_PATH,
   DEFAULT_MODEL,
-  OPENROUTER_URL,
   Preferences,
   getInputText,
-  openRouterHeaders,
+  modelRouting,
   parseQuickTranslateResult,
   quickTranslateSystemPrompt,
   resolveApiKey,
 } from "./translate-core";
 import { pillText, showPillOverlay, showSplitPillOverlay } from "./pill";
-
-interface ChatCompletion {
-  choices?: { message?: { content?: string } }[];
-}
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -22,11 +19,14 @@ export default async function TranslateSelectionQuick() {
   // Immediate feedback FIRST — before the (slow) selected-text grab, so the pill
   // area reacts the moment the hotkey is pressed.
   const toast = await showToast({ style: Toast.Style.Animated, title: "Translating…" });
-  const fail = async (title: string, message?: string, holdMs = 5000) => {
+  const diag = new Attempt("translate-selection");
+  // `logging` (the diagnostic record, plus a network re-check after API failures) runs while the
+  // failure toast is on screen, so it adds no time.
+  const fail = async (title: string, message: string, holdMs: number, logging: Promise<void>) => {
     toast.style = Toast.Style.Failure;
     toast.title = title;
-    if (message) toast.message = message;
-    await sleep(holdMs);
+    toast.message = message;
+    await Promise.all([sleep(holdMs), logging]);
     await toast.hide();
   };
 
@@ -38,41 +38,39 @@ export default async function TranslateSelectionQuick() {
 
   const apiKey = resolveApiKey(prefs.apiKey);
   if (!apiKey) {
-    await fail("No OpenRouter API key", `Set it in the extension preferences or ${CONFIG_PATH}`);
+    const message = `Set it in the extension preferences or ${CONFIG_PATH}`;
+    await fail("No OpenRouter API key", message, 5000, diag.fail("no-key", message));
     return;
   }
+  diag.set("key", describeApiKey(prefs.apiKey, apiKey));
 
-  const input = await getInputText();
+  const input = await getInputText(diag);
+  diag.captureFrontmostApp();
   if (!input) {
-    await fail("No text selected", "And the clipboard is empty");
+    await fail("No text selected", "And the clipboard is empty", 5000, diag.fail("no-input", "No text selected"));
     return;
   }
 
   try {
-    const resp = await fetch(OPENROUTER_URL, {
-      method: "POST",
-      signal: AbortSignal.timeout(45000),
-      headers: openRouterHeaders(apiKey),
-      body: JSON.stringify({
-        model,
+    const result = await postChatCompletion(
+      apiKey,
+      {
+        ...modelRouting(model),
         temperature: 0.2,
         response_format: { type: "json_object" },
         messages: [
           { role: "system", content: quickTranslateSystemPrompt(primary, secondary) },
           { role: "user", content: input.text },
         ],
-      }),
-    });
-    if (!resp.ok) {
-      const bodyText = await resp.text().catch(() => "");
-      throw new Error(`OpenRouter ${resp.status}: ${bodyText.slice(0, 200)}`);
-    }
-    const data = (await resp.json()) as ChatCompletion;
-    const raw = data.choices?.[0]?.message?.content?.trim() ?? "";
-    if (!raw) throw new Error("The model returned an empty translation.");
+      },
+      diag,
+    );
+    const raw = result.content;
+    if (!raw) throw emptyResultError("translation", result);
 
     const parsed = parseQuickTranslateResult(raw);
     const translation = parsed?.translation ?? raw; // never lose a good translation over a formatting hiccup
+    diag.set("result", { json: !!parsed, targetLanguage: parsed?.targetLanguage, chars: translation.length });
 
     if (prefs.copyQuickResult) await Clipboard.copy(translation);
 
@@ -82,21 +80,29 @@ export default async function TranslateSelectionQuick() {
     const isPrimaryTarget = parsed?.targetLanguage.trim().toLowerCase() === primary.trim().toLowerCase();
     if (
       isPrimaryTarget &&
-      showSplitPillOverlay({ originalText: input.text, translation, primaryLanguage: primary, secondaryLanguage: secondary, apiKey, model }, pillSeconds)
+      showSplitPillOverlay(
+        { originalText: input.text, translation, primaryLanguage: primary, secondaryLanguage: secondary, apiKey, ...modelRouting(model) },
+        pillSeconds,
+      )
     ) {
+      diag.set("display", "split-pill");
       await toast.hide();
     } else if (showPillOverlay(translation, pillSeconds)) {
+      diag.set("display", "pill");
       await toast.hide();
     } else {
       // fallback: Raycast toast is single-line, held open for the configured duration
+      diag.set("display", "toast");
       toast.style = Toast.Style.Success;
       toast.title = pillText(translation);
+      await diag.ok();
       await sleep(pillSeconds * 1000);
       await toast.hide();
+      return;
     }
+    await diag.ok();
   } catch (e) {
-    const err = e as Error;
-    const msg = err.name === "TimeoutError" || err.name === "AbortError" ? "Timed out after 45 s" : err.message;
-    await fail("Translation failed", msg, 6000);
+    const message = failureMessage(e);
+    await fail("Translation failed", message, 6000, diag.fail(failureKind(e), message, e, { apiKey }));
   }
 }

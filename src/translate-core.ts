@@ -2,6 +2,7 @@ import { Clipboard, getSelectedText } from "@raycast/api";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { type Attempt, shortHash } from "./diagnostics";
 
 export interface Preferences {
   primaryLanguage: string;
@@ -16,6 +17,17 @@ export const CONFIG_PATH = path.join(os.homedir(), ".config", "raycast-llm-trans
 
 export const DEFAULT_MODEL = "google/gemini-2.5-flash-lite";
 
+/** Answers when the selected model can't — above all while Google rate-limits the capacity that
+ *  OpenRouter shares across all its users for Gemini Flash Lite (HTTP 429 "rate-limited upstream",
+ *  in bursts of ~15–20 s). Different upstream (OpenAI via Azure), same price, on the key's allow-list. */
+export const FALLBACK_MODEL = "openai/gpt-4.1-nano";
+
+/** Request fields for OpenRouter's model fallback: `models` is tried in order, and the response's
+ *  `model` says which one answered. */
+export function modelRouting(model: string): { model: string; models?: string[] } {
+  return model === FALLBACK_MODEL ? { model } : { model, models: [model, FALLBACK_MODEL] };
+}
+
 export function resolveApiKey(prefKey: string | undefined): string | undefined {
   if (prefKey && prefKey.trim().length > 0) return prefKey.trim();
   try {
@@ -27,20 +39,41 @@ export function resolveApiKey(prefKey: string | undefined): string | undefined {
   return undefined;
 }
 
-export async function getInputText(): Promise<{ text: string; source: "selection" | "clipboard" } | undefined> {
+/** Selected text, falling back to the clipboard. With `diag`, records how the text was obtained (or
+ *  why not) — sizes and a hash only, never the text itself. */
+export async function getInputText(
+  diag?: Attempt,
+): Promise<{ text: string; source: "selection" | "clipboard" } | undefined> {
+  const started = performance.now();
+  const info: Record<string, unknown> = {};
+  let result: { text: string; source: "selection" | "clipboard" } | undefined;
   try {
     const sel = await getSelectedText();
-    if (sel && sel.trim().length > 0) return { text: sel, source: "selection" };
-  } catch {
+    if (sel && sel.trim().length > 0) result = { text: sel, source: "selection" };
+    else info.selection = "empty";
+  } catch (e) {
     // no selection in the frontmost app — fall back to clipboard
+    info.selection = `error: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300);
   }
-  try {
-    const clip = await Clipboard.readText();
-    if (clip && clip.trim().length > 0) return { text: clip, source: "clipboard" };
-  } catch {
-    // ignore
+  info.selectionMs = Math.round(performance.now() - started);
+  if (!result) {
+    try {
+      const clip = await Clipboard.readText();
+      if (clip && clip.trim().length > 0) result = { text: clip, source: "clipboard" };
+      else info.clipboard = clip === undefined ? "no text" : "empty";
+    } catch (e) {
+      info.clipboard = `error: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300);
+    }
   }
-  return undefined;
+  if (result) {
+    info.source = result.source;
+    info.chars = result.text.length;
+    info.lines = result.text.split("\n").length;
+    info.sha256 = shortHash(result.text);
+  }
+  diag?.set("input", info);
+  diag?.mark("input");
+  return result;
 }
 
 export function systemPrompt(primary: string, secondary: string, forcedTarget?: string): string {

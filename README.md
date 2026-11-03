@@ -32,6 +32,10 @@ bottom of your screen — then fades away. Translation is done by a fast, cheap 
   language), unlike the auto-detecting hotkey command.
 - Configurable pill duration and model (defaults to `google/gemini-2.5-flash-lite` — a typical
   sentence costs around $0.00001).
+- **Automatic fallback** — when the selected model can't answer, OpenRouter answers with
+  `openai/gpt-4.1-nano` instead (same price, different upstream). Google rate-limits the Gemini
+  Flash Lite capacity OpenRouter shares across its users in bursts of ~15–20 s (HTTP 429
+  "rate-limited upstream"); without the fallback, every translation in such a burst failed.
 
 ## Install
 
@@ -74,6 +78,32 @@ fades after the configured duration.
 (same Settings page), press it, and a native input prompt appears — no Raycast window, just the
 prompt. Type a word or phrase and press Enter; its meanings show up in the same pill — hover to
 keep it up, move away and it fades. Escape, or clicking away from the prompt, cancels it.
+
+## Diagnostics
+
+Every run appends JSON lines to `~/Library/Logs/raycast-llm-translate/diagnostics.jsonl` (rotated
+once at 5 MB to `diagnostics.jsonl.1`; Console.app shows it under Log Reports):
+
+- **`start` / `end`** per attempt, sharing an `attempt` id. `end` has the outcome and, on failure,
+  the error kind and full cause chain (e.g. `ECONNRESET` behind fetch's generic "fetch failed"),
+  HTTP status, body and headers (`cf-ray`, `x-generation-id`, `retry-after`), OpenRouter's
+  generation id, provider, the model that answered (`fallback: true` when it was the fallback
+  model) and finish reasons, per-phase timings, the connection trace (IPv4 or
+  IPv6 address, when the request was sent, when headers arrived), network interfaces and the time
+  since the Mac last woke from sleep. A `start` without an `end` means the command was killed
+  before it finished.
+- **`probe`** after a failed API call: DNS, a TLS handshake over IPv6 and IPv4, a general internet
+  check (captive.apple.com) and the API key's status — run while the error toast is showing.
+- **`pill-explain`**: the pill's word-explanation lookups, logged by the native helper.
+
+Never logged: the API key, the selected text or the translation. The input appears only as its
+length and a SHA-256 prefix, so repeated attempts on the same text are recognizable.
+
+```bash
+# one line per attempt
+jq -r 'select(.event=="end") | [.ts, .cmd, .outcome, .error.kind // "", .error.message // ""] | @tsv' \
+  ~/Library/Logs/raycast-llm-translate/diagnostics.jsonl | tail -30
+```
 
 ## License
 

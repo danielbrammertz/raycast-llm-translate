@@ -9,13 +9,14 @@ import {
   showToast,
 } from "@raycast/api";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Attempt, describeApiKey } from "./diagnostics";
+import { emptyResultError, failureKind, failureMessage, streamChatCompletion } from "./openrouter";
 import {
   CONFIG_PATH,
   DEFAULT_MODEL,
-  OPENROUTER_URL,
   Preferences,
   getInputText,
-  openRouterHeaders,
+  modelRouting,
   resolveApiKey,
   systemPrompt,
 } from "./translate-core";
@@ -40,6 +41,8 @@ export default function TranslateSelectionWindow() {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const diag = new Attempt("translate-selection-window");
+    if (forcedTarget) diag.set("forcedTarget", forcedTarget);
 
     const apiKey = resolveApiKey(prefs.apiKey);
     if (!apiKey) {
@@ -48,76 +51,52 @@ export default function TranslateSelectionWindow() {
         output: "",
         error: `No OpenRouter API key found. Add one in the extension preferences or in ${CONFIG_PATH}.`,
       });
+      void diag.fail("no-key", "No OpenRouter API key found");
       return;
     }
+    diag.set("key", describeApiKey(prefs.apiKey, apiKey));
 
-    const input = await getInputText();
+    const input = await getInputText(diag);
+    diag.captureFrontmostApp();
     if (!input) {
       setState({ loading: false, output: "", error: "No text selected — and the clipboard is empty." });
+      void diag.fail("no-input", "No text selected");
       return;
     }
 
     setState({ loading: true, output: "", inputSource: input.source });
 
     try {
-      const resp = await fetch(OPENROUTER_URL, {
-        method: "POST",
-        signal: controller.signal,
-        headers: openRouterHeaders(apiKey),
-        body: JSON.stringify({
-          model,
+      const result = await streamChatCompletion(
+        apiKey,
+        {
+          ...modelRouting(model),
           temperature: 0.2,
-          stream: true,
           messages: [
             { role: "system", content: systemPrompt(primary, secondary, forcedTarget) },
             { role: "user", content: input.text },
           ],
-        }),
-      });
-
-      if (!resp.ok || !resp.body) {
-        const bodyText = await resp.text().catch(() => "");
-        throw new Error(`OpenRouter ${resp.status}: ${bodyText.slice(0, 300)}`);
-      }
-
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let acc = "";
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith("data:")) continue;
-          const payload = trimmed.slice(5).trim();
-          if (payload === "[DONE]") continue;
-          try {
-            const json = JSON.parse(payload);
-            const delta: string = json.choices?.[0]?.delta?.content ?? "";
-            if (delta) {
-              acc += delta;
-              setState((s) => ({ ...s, output: acc }));
-            }
-          } catch {
-            // ignore malformed SSE fragments
-          }
-        }
-      }
-      setState((s) => ({
-        ...s,
-        loading: false,
-        output: acc,
-        error: acc.length > 0 ? undefined : "The model returned an empty translation.",
-      }));
+        },
+        diag,
+        controller.signal,
+        (acc) => setState((s) => ({ ...s, output: acc })),
+      );
+      const acc = result.content;
+      const emptyError = acc.length > 0 ? undefined : emptyResultError("translation", result);
+      setState((s) => ({ ...s, loading: false, output: acc, error: emptyError?.message }));
+      if (emptyError) void diag.fail("empty", emptyError.message, undefined, { apiKey });
+      else void diag.ok({ result: { chars: acc.length } });
     } catch (e) {
       const err = e as Error;
-      if (err.name === "AbortError") return;
-      setState((s) => ({ ...s, loading: false, error: err.message }));
-      await showToast({ style: Toast.Style.Failure, title: "Translation failed", message: err.message });
+      if (err.name === "AbortError") {
+        void diag.cancelled();
+        return;
+      }
+      const message = failureMessage(e);
+      setState((s) => ({ ...s, loading: false, error: message }));
+      const logging = diag.fail(failureKind(e), message, e, { apiKey });
+      await showToast({ style: Toast.Style.Failure, title: "Translation failed", message });
+      await logging;
     }
   }
 
