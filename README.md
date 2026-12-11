@@ -39,20 +39,25 @@ bottom of your screen — then fades away. Translation is done by a fast, cheap 
 
 ## Install
 
-Requires [Raycast](https://raycast.com), Node.js, and the Xcode Command Line Tools (for the
-native helpers).
+Requires [Raycast](https://raycast.com) 2 or later, Node.js 22.22.2 or later, and the Xcode
+Command Line Tools (for the native helpers).
 
 ```bash
 git clone https://github.com/danielbrammertz/raycast-llm-translate.git
 cd raycast-llm-translate
 npm install
-npm run dev        # wait for "ready", then Ctrl-C — the extension stays installed in Raycast
+npx ray build      # compiles the extension straight into Raycast and reloads it
 bash scripts/build-helpers.sh   # compiles the pill + input prompt to ~/.config/raycast-llm-translate/bin/
 ```
 
 Without the pill helper, `Translate Selection` still works and falls back to a single-line
 Raycast toast. `Dictionary Lookup` needs the input-prompt helper to have anywhere to type into —
 without it, it shows a clear error toast telling you to run the build script above.
+
+**Commands stopped working after a Raycast upgrade?** The upgrade to Raycast 2 kept locally built
+extensions registered (hotkeys included) but dropped their compiled code, so every launch failed
+with "Missing executable. You might need to build the extension." in Raycast's log
+(`~/Library/Logs/com.raycast.macos/`). Run `npx ray build` in this folder again to restore them.
 
 ## API key
 
